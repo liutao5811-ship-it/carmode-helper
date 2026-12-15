@@ -1,4 +1,4 @@
-name: Build CarModeHelper IPA
+name: Build CarModeVPN IPA
 
 on:
   workflow_dispatch:
@@ -16,102 +16,280 @@ jobs:
       - name: Install XcodeGen
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
 
-      - name: Generate SwiftUI project
+      - name: Generate App and PacketTunnel Extension
         run: |
-          mkdir -p Sources
+          mkdir -p App Extension
 
-          cat << 'SWIFT' > Sources/CarModeHelperApp.swift
+          cat << 'SWIFT' > App/CarModeVPNApp.swift
           import SwiftUI
+          import NetworkExtension
           import UIKit
 
           @main
-          struct CarModeHelperApp: App {
+          struct CarModeVPNApp: App {
+              @StateObject private var vpn = LocalVPNController()
+
               var body: some Scene {
                   WindowGroup {
                       ContentView()
+                          .environmentObject(vpn)
                           .preferredColorScheme(.dark)
                   }
               }
           }
 
+          @MainActor
+          final class LocalVPNController: ObservableObject {
+              static let tunnelBundleID = "com.liutao.carmodevpn.tunnel"
+
+              @Published var virtualIP = "198.18.0.1"
+              @Published var targetPort = "8787"
+              @Published private(set) var status: NEVPNStatus = .disconnected
+              @Published private(set) var message = "未连接"
+
+              private var manager: NETunnelProviderManager?
+              private var observer: NSObjectProtocol?
+
+              init() {
+                  observer = NotificationCenter.default.addObserver(
+                      forName: .NEVPNStatusDidChange,
+                      object: nil,
+                      queue: .main
+                  ) { [weak self] note in
+                      guard let conn = note.object as? NEVPNConnection else { return }
+                      Task { @MainActor in
+                          self?.applyStatus(conn.status)
+                      }
+                  }
+                  Task { await load() }
+              }
+
+              deinit {
+                  if let observer { NotificationCenter.default.removeObserver(observer) }
+              }
+
+              func load() async {
+                  do {
+                      let list = try await NETunnelProviderManager.loadAllFromPreferences()
+                      if let found = list.first(where: {
+                          ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
+                      }) {
+                          manager = found
+                          applyStatus(found.connection.status)
+                      } else {
+                          manager = NETunnelProviderManager()
+                      }
+                  } catch {
+                      message = "读取 VPN 失败: \(error.localizedDescription)"
+                  }
+              }
+
+              func toggle() async {
+                  if status == .connected || status == .connecting || status == .reasserting {
+                      manager?.connection.stopVPNTunnel()
+                      return
+                  }
+                  let port = UInt16(targetPort) ?? 8787
+                  do {
+                      let mgr = manager ?? NETunnelProviderManager()
+                      let proto = NETunnelProviderProtocol()
+                      proto.providerBundleIdentifier = Self.tunnelBundleID
+                      proto.serverAddress = virtualIP
+                      proto.providerConfiguration = [
+                          "virtualIP": virtualIP,
+                          "targetPort": Int(port)
+                      ]
+                      mgr.protocolConfiguration = proto
+                      mgr.localizedDescription = "CarMode Local VPN"
+                      mgr.isEnabled = true
+                      try await mgr.saveToPreferences()
+                      try await mgr.loadFromPreferences()
+                      manager = mgr
+                      try mgr.connection.startVPNTunnel()
+                  } catch {
+                      message = "启动失败: \(error.localizedDescription)"
+                  }
+              }
+
+              private func applyStatus(_ s: NEVPNStatus) {
+                  status = s
+                  switch s {
+                  case .connected: message = "本地 VPN 通道已开启"
+                  case .connecting: message = "正在启动..."
+                  case .disconnecting: message = "正在断开..."
+                  case .reasserting: message = "正在重连..."
+                  case .invalid: message = "配置或签名权限无效"
+                  default: message = "未连接"
+                  }
+              }
+          }
+
           struct ContentView: View {
-              @AppStorage("publicDomain") private var publicDomain = "https://car.example.com"
-              @AppStorage("carModePort") private var carModePort = 8787
-              @State private var portStatus = "未检测"
-              @State private var portOK: Bool?
+              @EnvironmentObject private var vpn: LocalVPNController
               @State private var copied = false
+
+              private var active: Bool {
+                  vpn.status == .connected || vpn.status == .connecting || vpn.status == .reasserting
+              }
+
+              private var browserURL: String {
+                  "http://\(vpn.virtualIP):\(vpn.targetPort)"
+              }
 
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("本机 CarMode 状态") {
+                          Section("CarMode 本地 VPN 通道") {
                               HStack {
-                                  Text("TCP \(carModePort)")
+                                  Text(vpn.message)
                                   Spacer()
-                                  Text(portStatus)
-                                      .foregroundStyle(portOK == true ? .green : (portOK == false ? .orange : .secondary))
-                                  Button("检测") {
-                                      Task { await probePort() }
+                                  Button(active ? "停止" : "开启通道") {
+                                      Task { await vpn.toggle() }
                                   }
-                                  .buttonStyle(.bordered)
+                                  .buttonStyle(.borderedProminent)
+                                  .tint(active ? .red : .blue)
                               }
-                              Button("打开 WireGuard 开启隧道") {
-                                  if let url = URL(string: "wireguard://") {
-                                      UIApplication.shared.open(url)
-                                  }
+                              HStack {
+                                  Text("虚拟 IP")
+                                  TextField("198.18.0.1", text: $vpn.virtualIP)
+                                      .multilineTextAlignment(.trailing)
+                                      .keyboardType(.decimalPad)
+                              }
+                              HStack {
+                                  Text("CarMode 端口")
+                                  TextField("8787", text: $vpn.targetPort)
+                                      .multilineTextAlignment(.trailing)
+                                      .keyboardType(.numberPad)
                               }
                           }
 
-                          Section("特斯拉车机浏览器地址") {
-                              TextField("https://car.example.com", text: $publicDomain)
-                                  .textInputAutocapitalization(.never)
-                                  .autocorrectionDisabled()
-                                  .keyboardType(.URL)
-                              Button(copied ? "已复制地址" : "复制车机访问地址") {
-                                  UIPasteboard.general.string = publicDomain
+                          Section("特斯拉浏览器访问地址") {
+                              Text(browserURL)
+                                  .font(.system(.body, design: .monospaced))
+                              Button(copied ? "已复制" : "复制地址") {
+                                  UIPasteboard.general.string = browserURL
                                   copied = true
                               }
                           }
-
-                          Section("使用顺序") {
-                              Text("1. 打开 CarMode，输出方式设为「车机浏览器」，允许本地网络权限。")
-                              Text("2. 打开 WireGuard 启用 VPS 隧道。")
-                              Text("3. 关闭低电量模式并将 CarMode 留在前台，车机浏览器打开上方 HTTPS 域名。")
-                          }
-                          .font(.footnote)
-                          .foregroundStyle(.secondary)
                       }
-                      .navigationTitle("CarMode 助手")
-                  }
-              }
-
-              @MainActor
-              private func probePort() async {
-                  guard let url = URL(string: "http://127.0.0.1:\(carModePort)/") else {
-                      portOK = false
-                      portStatus = "端口无效"
-                      return
-                  }
-                  var req = URLRequest(url: url)
-                  req.timeoutInterval = 2.5
-                  do {
-                      let (_, resp) = try await URLSession.shared.data(for: req)
-                      if let http = resp as? HTTPURLResponse, (200..<500).contains(http.statusCode) {
-                          portOK = true
-                          portStatus = "监听中"
-                      } else {
-                          portOK = true
-                          portStatus = "可达"
-                      }
-                  } catch {
-                      portOK = false
-                      portStatus = "未检测到"
+                      .navigationTitle("CarMode VPN")
                   }
               }
           }
           SWIFT
 
-          cat << 'PLIST' > Info.plist
+          cat << 'SWIFT' > Extension/PacketTunnelProvider.swift
+          import Foundation
+          import NetworkExtension
+          import Network
+
+          final class PacketTunnelProvider: NEPacketTunnelProvider {
+              private var tcpListener: NWListener?
+              private var virtualIP = "198.18.0.1"
+              private var port: UInt16 = 8787
+
+              override func startTunnel(
+                  options: [String: NSObject]?,
+                  completionHandler: @escaping (Error?) -> Void
+              ) {
+                  if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+                     let cfg = proto.providerConfiguration {
+                      if let ip = cfg["virtualIP"] as? String, !ip.isEmpty {
+                          virtualIP = ip
+                      }
+                      if let p = cfg["targetPort"] as? Int, p > 0, p < 65536 {
+                          port = UInt16(p)
+                      }
+                  }
+
+                  let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: virtualIP)
+                  let ipv4 = NEIPv4Settings(addresses: [virtualIP], subnetMasks: ["255.255.255.0"])
+                  let parts = virtualIP.split(separator: ".")
+                  let routePrefix = parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2]).0" : "198.18.0.0"
+                  ipv4.includedRoutes = [
+                      NEIPv4Route(destinationAddress: routePrefix, subnetMask: "255.255.255.0")
+                  ]
+                  settings.ipv4Settings = ipv4
+                  settings.mtu = 1400
+
+                  setTunnelNetworkSettings(settings) { [weak self] error in
+                      if let error {
+                          completionHandler(error)
+                          return
+                      }
+                      do {
+                          try self?.startLocalProxy()
+                          completionHandler(nil)
+                      } catch {
+                          completionHandler(error)
+                      }
+                  }
+              }
+
+              override func stopTunnel(
+                  with reason: NEProviderStopReason,
+                  completionHandler: @escaping () -> Void
+              ) {
+                  tcpListener?.cancel()
+                  tcpListener = nil
+                  completionHandler()
+              }
+
+              private func startLocalProxy() throws {
+                  guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+                  let listener = try NWListener(using: .tcp, on: nwPort)
+                  listener.newConnectionHandler = { [weak self] client in
+                      self?.bridge(client: client)
+                  }
+                  listener.start(queue: .global(qos: .userInitiated))
+                  tcpListener = listener
+              }
+
+              private func bridge(client: NWConnection) {
+                  guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                      client.cancel()
+                      return
+                  }
+                  let upstream = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
+                  let queue = DispatchQueue.global(qos: .userInitiated)
+                  client.start(queue: queue)
+                  upstream.start(queue: queue)
+                  pipe(from: client, to: upstream, rewriteResponse: false)
+                  pipe(from: upstream, to: client, rewriteResponse: true)
+              }
+
+              private func pipe(from src: NWConnection, to dst: NWConnection, rewriteResponse: Bool) {
+                  src.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                      if let data, !data.isEmpty {
+                          let outData = rewriteResponse ? (self?.rewritePrivateIPs(in: data) ?? data) : data
+                          dst.send(content: outData, completion: .contentProcessed { _ in
+                              if !isComplete && error == nil {
+                                  self?.pipe(from: src, to: dst, rewriteResponse: rewriteResponse)
+                              } else {
+                                  dst.cancel()
+                              }
+                          })
+                      } else if isComplete || error != nil {
+                          dst.cancel()
+                      }
+                  }
+              }
+
+              private func rewritePrivateIPs(in data: Data) -> Data {
+                  guard let text = String(data: data, encoding: .utf8) else { return data }
+                  guard text.contains("candidate") || text.contains("172.20.") || text.contains("192.168.") else {
+                      return data
+                  }
+                  let pattern = #"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b"#
+                  guard let regex = try? NSRegularExpression(pattern: pattern) else { return data }
+                  let range = NSRange(text.startIndex..., in: text)
+                  let replaced = regex.stringByReplacingMatches(in: text, range: range, withTemplate: virtualIP)
+                  return replaced.data(using: .utf8) ?? data
+              }
+          }
+          SWIFT
+
+          cat << 'PLIST' > App/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -119,7 +297,7 @@ jobs:
               <key>CFBundleDevelopmentRegion</key>
               <string>zh_CN</string>
               <key>CFBundleDisplayName</key>
-              <string>CarMode助手</string>
+              <string>CarMode VPN</string>
               <key>CFBundleExecutable</key>
               <string>$(EXECUTABLE_NAME)</string>
               <key>CFBundleIdentifier</key>
@@ -131,15 +309,11 @@ jobs:
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
-              <string>1.0.0</string>
+              <string>2.0.0</string>
               <key>CFBundleVersion</key>
-              <string>1</string>
-              <key>LSApplicationQueriesSchemes</key>
-              <array>
-                  <string>wireguard</string>
-              </array>
+              <string>2</string>
               <key>NSLocalNetworkUsageDescription</key>
-              <string>用于检测本机 CarMode 服务端口（默认 8787）状态。</string>
+              <string>用于通过本地 VPN 通道连接本机 CarMode 服务。</string>
               <key>NSAppTransportSecurity</key>
               <dict>
                   <key>NSAllowsLocalNetworking</key>
@@ -155,10 +329,70 @@ jobs:
           </plist>
           PLIST
 
+          cat << 'PLIST' > Extension/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleDisplayName</key>
+              <string>CarModeVPNTunnel</string>
+              <key>CFBundleExecutable</key>
+              <string>$(EXECUTABLE_NAME)</string>
+              <key>CFBundleIdentifier</key>
+              <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>$(PRODUCT_NAME)</string>
+              <key>CFBundlePackageType</key>
+              <string>XPC!</string>
+              <key>CFBundleShortVersionString</key>
+              <string>2.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>2</string>
+              <key>NSExtension</key>
+              <dict>
+                  <key>NSExtensionPointIdentifier</key>
+                  <string>com.apple.networkextension.packet-tunnel</string>
+                  <key>NSExtensionPrincipalClass</key>
+                  <string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
+              </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          cat << 'ENT' > App/App.entitlements
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.developer.networking.networkextension</key>
+              <array>
+                  <string>packet-tunnel-provider</string>
+              </array>
+          </dict>
+          </plist>
+          ENT
+
+          cat << 'ENT' > Extension/Extension.entitlements
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.developer.networking.networkextension</key>
+              <array>
+                  <string>packet-tunnel-provider</string>
+              </array>
+          </dict>
+          </plist>
+          ENT
+
           cat << 'YML' > project.yml
-          name: CarModeHelper
+          name: CarModeVPN
           options:
-            bundleIdPrefix: com.liutao.carmodehelper
+            bundleIdPrefix: com.liutao.carmodevpn
             deploymentTarget:
               iOS: "16.4"
           settings:
@@ -167,26 +401,44 @@ jobs:
               ARCHS: arm64
               TARGETED_DEVICE_FAMILY: "1"
           targets:
-            CarModeHelper:
+            CarModeVPN:
               type: application
               platform: iOS
               sources:
-                - path: Sources
+                - path: App
               info:
-                path: Info.plist
+                path: App/Info.plist
+              entitlements:
+                path: App/App.entitlements
               settings:
                 base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.liutao.carmodehelper
+                  PRODUCT_BUNDLE_IDENTIFIER: com.liutao.carmodevpn
                   GENERATE_INFOPLIST_FILE: false
+              dependencies:
+                - target: CarModeVPNTunnel
+            CarModeVPNTunnel:
+              type: app-extension
+              platform: iOS
+              sources:
+                - path: Extension
+              info:
+                path: Extension/Info.plist
+              entitlements:
+                path: Extension/Extension.entitlements
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.liutao.carmodevpn.tunnel
+                  GENERATE_INFOPLIST_FILE: false
+                  APPLICATION_EXTENSION_API_ONLY: true
           YML
 
           xcodegen generate
 
-      - name: Build unsigned IPA for Sideloadly
+      - name: Build unsigned IPA
         run: |
           xcodebuild \
-            -project CarModeHelper.xcodeproj \
-            -scheme CarModeHelper \
+            -project CarModeVPN.xcodeproj \
+            -scheme CarModeVPN \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -199,19 +451,19 @@ jobs:
             build
 
           mkdir -p Payload
-          cp -r build/Release-iphoneos/CarModeHelper.app Payload/
-          zip -qry CarModeHelper-unsigned.ipa Payload
+          cp -r build/Release-iphoneos/CarModeVPN.app Payload/
+          zip -qry CarModeVPN-unsigned.ipa Payload
 
       - name: Upload unsigned IPA to Release
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: CarModeHelper 1.0.0 (Sideloadly)
-          files: CarModeHelper-unsigned.ipa
+          tag_name: v2.0.0
+          name: CarModeVPN 2.0.0 (Local PacketTunnel)
+          files: CarModeVPN-unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CarModeHelper-unsigned-ipa
-          path: CarModeHelper-unsigned.ipa
+          name: CarModeVPN-unsigned-ipa
+          path: CarModeVPN-unsigned.ipa
