@@ -1,0 +1,217 @@
+name: Build CarModeHelper IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Install XcodeGen
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Generate SwiftUI project
+        run: |
+          mkdir -p Sources
+
+          cat << 'SWIFT' > Sources/CarModeHelperApp.swift
+          import SwiftUI
+          import UIKit
+
+          @main
+          struct CarModeHelperApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                          .preferredColorScheme(.dark)
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              @AppStorage("publicDomain") private var publicDomain = "https://car.example.com"
+              @AppStorage("carModePort") private var carModePort = 8787
+              @State private var portStatus = "未检测"
+              @State private var portOK: Bool?
+              @State private var copied = false
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("本机 CarMode 状态") {
+                              HStack {
+                                  Text("TCP \(carModePort)")
+                                  Spacer()
+                                  Text(portStatus)
+                                      .foregroundStyle(portOK == true ? .green : (portOK == false ? .orange : .secondary))
+                                  Button("检测") {
+                                      Task { await probePort() }
+                                  }
+                                  .buttonStyle(.bordered)
+                              }
+                              Button("打开 WireGuard 开启隧道") {
+                                  if let url = URL(string: "wireguard://") {
+                                      UIApplication.shared.open(url)
+                                  }
+                              }
+                          }
+
+                          Section("特斯拉车机浏览器地址") {
+                              TextField("https://car.example.com", text: $publicDomain)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                                  .keyboardType(.URL)
+                              Button(copied ? "已复制地址" : "复制车机访问地址") {
+                                  UIPasteboard.general.string = publicDomain
+                                  copied = true
+                              }
+                          }
+
+                          Section("使用顺序") {
+                              Text("1. 打开 CarMode，输出方式设为「车机浏览器」，允许本地网络权限。")
+                              Text("2. 打开 WireGuard 启用 VPS 隧道。")
+                              Text("3. 关闭低电量模式并将 CarMode 留在前台，车机浏览器打开上方 HTTPS 域名。")
+                          }
+                          .font(.footnote)
+                          .foregroundStyle(.secondary)
+                      }
+                      .navigationTitle("CarMode 助手")
+                  }
+              }
+
+              @MainActor
+              private func probePort() async {
+                  guard let url = URL(string: "http://127.0.0.1:\(carModePort)/") else {
+                      portOK = false
+                      portStatus = "端口无效"
+                      return
+                  }
+                  var req = URLRequest(url: url)
+                  req.timeoutInterval = 2.5
+                  do {
+                      let (_, resp) = try await URLSession.shared.data(for: req)
+                      if let http = resp as? HTTPURLResponse, (200..<500).contains(http.statusCode) {
+                          portOK = true
+                          portStatus = "监听中"
+                      } else {
+                          portOK = true
+                          portStatus = "可达"
+                      }
+                  } catch {
+                      portOK = false
+                      portStatus = "未检测到"
+                  }
+              }
+          }
+          SWIFT
+
+          cat << 'PLIST' > Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleDisplayName</key>
+              <string>CarMode助手</string>
+              <key>CFBundleExecutable</key>
+              <string>$(EXECUTABLE_NAME)</string>
+              <key>CFBundleIdentifier</key>
+              <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>$(PRODUCT_NAME)</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSApplicationQueriesSchemes</key>
+              <array>
+                  <string>wireguard</string>
+              </array>
+              <key>NSLocalNetworkUsageDescription</key>
+              <string>用于检测本机 CarMode 服务端口（默认 8787）状态。</string>
+              <key>NSAppTransportSecurity</key>
+              <dict>
+                  <key>NSAllowsLocalNetworking</key>
+                  <true/>
+              </dict>
+              <key>UILaunchScreen</key>
+              <dict/>
+              <key>UISupportedInterfaceOrientations</key>
+              <array>
+                  <string>UIInterfaceOrientationPortrait</string>
+              </array>
+          </dict>
+          </plist>
+          PLIST
+
+          cat << 'YML' > project.yml
+          name: CarModeHelper
+          options:
+            bundleIdPrefix: com.liutao.carmodehelper
+            deploymentTarget:
+              iOS: "16.4"
+          settings:
+            base:
+              SWIFT_VERSION: "5.9"
+              ARCHS: arm64
+              TARGETED_DEVICE_FAMILY: "1"
+          targets:
+            CarModeHelper:
+              type: application
+              platform: iOS
+              sources:
+                - path: Sources
+              info:
+                path: Info.plist
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.liutao.carmodehelper
+                  GENERATE_INFOPLIST_FILE: false
+          YML
+
+          xcodegen generate
+
+      - name: Build unsigned IPA for Sideloadly
+        run: |
+          xcodebuild \
+            -project CarModeHelper.xcodeproj \
+            -scheme CarModeHelper \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SYMROOT=build \
+            build
+
+          mkdir -p Payload
+          cp -r build/Release-iphoneos/CarModeHelper.app Payload/
+          zip -qry CarModeHelper-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA to Release
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: CarModeHelper 1.0.0 (Sideloadly)
+          files: CarModeHelper-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarModeHelper-unsigned-ipa
+          path: CarModeHelper-unsigned.ipa
